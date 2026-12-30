@@ -78,6 +78,9 @@
     .scrollbar-thin::-webkit-scrollbar { width: 5px; height: 5px; }
     .scrollbar-thin::-webkit-scrollbar-thumb { background: rgba(156,163,175,0.45); border-radius: 999px; }
   </style>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
 </head>
 <body class="min-h-screen flex flex-col transition-colors">
 
@@ -101,6 +104,10 @@
 
       <div class="flex items-center gap-1.5 shrink-0">
         <button id="calcToggleBtn" class="px-2.5 py-1 rounded-md border border-gray-200 dark:border-[#2f3545] hover:bg-gray-50 dark:hover:bg-[#1f2430] text-xs font-medium text-gray-700 dark:text-gray-200">계산기</button>
+        <button id="authBtn" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-gray-200 dark:border-[#2f3545] hover:bg-gray-50 dark:hover:bg-[#1f2430] text-xs font-medium text-gray-700 dark:text-gray-200 whitespace-nowrap" title="구글 로그인으로 PC·폰 자동 동기화">
+          <span id="syncDot" class="w-1.5 h-1.5 rounded-full bg-gray-400"></span>
+          <span id="authBtnText">로그인</span>
+        </button>
         <button id="backupModalBtn" class="px-2.5 py-1 rounded-md border border-gray-200 dark:border-[#2f3545] hover:bg-gray-50 dark:hover:bg-[#1f2430] text-xs font-medium text-gray-700 dark:text-gray-200">백업</button>
         <button id="themeToggleBtn" aria-label="테마 전환" class="w-7 h-7 rounded-md border border-gray-200 dark:border-[#2f3545] hover:bg-gray-50 dark:hover:bg-[#1f2430] flex items-center justify-center text-gray-600 dark:text-gray-300">
           <svg id="themeIcon" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
@@ -261,9 +268,10 @@
       }
     }
 
-    function saveState() {
+    function saveState(skipCloud = false) {
       state.lastSaved = new Date().toISOString();
       try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
+      if (!skipCloud && typeof scheduleCloudSave === 'function') scheduleCloudSave();
     }
 
     function saveRoundDraft() {
@@ -1318,6 +1326,194 @@
     applyTheme();
     quiz.list = shuffle(QUESTIONS);
     switchTab('dashboard');
+  </script>
+  <script>
+    (function initCloudSync() {
+      const firebaseConfig = {
+        apiKey: "AIzaSyD_gwWY5HwYrMoQ8mX8Vj07urQopJB3m7I",
+        authDomain: "elec-cbt-master.firebaseapp.com",
+        projectId: "elec-cbt-master",
+        storageBucket: "elec-cbt-master.firebasestorage.app",
+        messagingSenderId: "77459746932",
+        appId: "1:77459746932:web:0aec7f0189464bf39f6121"
+      };
+
+      let fbAuth = null;
+      let fbDb = null;
+      let currentUser = null;
+      let cloudTimer = null;
+      let unsubSnap = null;
+      let applyingRemote = false;
+
+      const btn = document.getElementById('authBtn');
+      const btnText = document.getElementById('authBtnText');
+      const dot = document.getElementById('syncDot');
+
+      function setSyncUI(status, label) {
+        if (!dot || !btnText) return;
+        const colors = {
+          off: 'bg-gray-400',
+          syncing: 'bg-amber-400 animate-pulse',
+          ok: 'bg-emerald-500',
+          err: 'bg-red-500'
+        };
+        dot.className = 'w-1.5 h-1.5 rounded-full ' + (colors[status] || colors.off);
+        if (label) btnText.textContent = label;
+      }
+
+      function normalizeCloudState(p) {
+        return {
+          history: (p && p.history) || {},
+          bookmarks: (p && p.bookmarks) || {},
+          cardStatus: (p && p.cardStatus) || {},
+          examHistory: Array.isArray(p && p.examHistory) ? p.examHistory : [],
+          roundDrafts: (p && p.roundDrafts && typeof p.roundDrafts === 'object') ? p.roundDrafts : {},
+          dark: (p && typeof p.dark === 'boolean') ? p.dark : true,
+          lastSaved: (p && p.lastSaved) || null
+        };
+      }
+
+      function hasAnyData(st) {
+        return st && (
+          Object.keys(st.history || {}).length > 0 ||
+          Object.keys(st.bookmarks || {}).length > 0 ||
+          (st.examHistory || []).length > 0 ||
+          Object.keys(st.roundDrafts || {}).length > 0
+        );
+      }
+
+      function pushToCloudNow() {
+        if (!fbDb || !currentUser || applyingRemote) return;
+        setSyncUI('syncing');
+        const payload = {
+          ...state,
+          email: currentUser.email || '',
+          displayName: currentUser.displayName || '',
+          updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+        };
+        fbDb.collection('users').doc(currentUser.uid).set(payload, { merge: true })
+          .then(() => setSyncUI('ok'))
+          .catch(err => {
+            console.warn('Cloud save error:', err);
+            setSyncUI('err');
+          });
+      }
+
+      window.scheduleCloudSave = function() {
+        if (!fbDb || !currentUser || applyingRemote) return;
+        setSyncUI('syncing');
+        if (cloudTimer) clearTimeout(cloudTimer);
+        cloudTimer = setTimeout(pushToCloudNow, 800);
+      };
+
+      function refreshActiveView() {
+        try {
+          applyTheme();
+          if (activeTab === 'dashboard') renderDashboard();
+          else if (activeTab === 'quiz') renderQuiz();
+          else if (activeTab === 'cards') renderCards();
+          else if (activeTab === 'wrong') renderWrong();
+        } catch (e) {}
+      }
+
+      function startListeningUser(user) {
+        if (unsubSnap) { unsubSnap(); unsubSnap = null; }
+        const ref = fbDb.collection('users').doc(user.uid);
+        const shortName = (user.displayName || user.email || '계정').split('@')[0].slice(0, 8);
+        setSyncUI('syncing', shortName);
+
+        ref.get().then(snap => {
+          if (snap.exists) {
+            const remote = normalizeCloudState(snap.data());
+            const localTime = state.lastSaved ? Date.parse(state.lastSaved) : 0;
+            const remoteTime = remote.lastSaved ? Date.parse(remote.lastSaved) : 0;
+            if (remoteTime >= localTime || !hasAnyData(state)) {
+              applyingRemote = true;
+              state = remote;
+              saveState(true);
+              refreshActiveView();
+              applyingRemote = false;
+              setSyncUI('ok', shortName);
+              showToast('클라우드 학습 기록을 불러왔습니다.');
+            } else {
+              pushToCloudNow();
+              setSyncUI('ok', shortName);
+            }
+          } else {
+            // First login on this account: upload existing local progress if any
+            if (hasAnyData(state)) pushToCloudNow();
+            setSyncUI('ok', shortName);
+            showToast('구글 동기화가 연결되었습니다.');
+          }
+        }).catch(err => {
+          console.warn('Cloud load error:', err);
+          setSyncUI('err', shortName);
+          showToast('Firestore 권한 또는 설정을 확인해주세요.');
+        });
+
+        // Live sync across PC <-> Phone when the other device saves
+        unsubSnap = ref.onSnapshot(snap => {
+          if (!snap.exists || snap.metadata.hasPendingWrites) return;
+          const remote = normalizeCloudState(snap.data());
+          const localTime = state.lastSaved ? Date.parse(state.lastSaved) : 0;
+          const remoteTime = remote.lastSaved ? Date.parse(remote.lastSaved) : 0;
+          if (remoteTime > localTime) {
+            applyingRemote = true;
+            state = remote;
+            saveState(true);
+            refreshActiveView();
+            applyingRemote = false;
+            setSyncUI('ok', shortName);
+          }
+        }, () => {});
+      }
+
+      try {
+        if (typeof firebase !== 'undefined' && firebase.initializeApp) {
+          firebase.initializeApp(firebaseConfig);
+          fbAuth = firebase.auth();
+          fbDb = firebase.firestore();
+
+          fbAuth.onAuthStateChanged(user => {
+            currentUser = user;
+            if (user) {
+              startListeningUser(user);
+            } else {
+              if (unsubSnap) { unsubSnap(); unsubSnap = null; }
+              setSyncUI('off', '로그인');
+            }
+          });
+        }
+      } catch (e) {
+        console.warn('Firebase init skipped:', e);
+        setSyncUI('off', '로그인');
+      }
+
+      if (btn) {
+        btn.addEventListener('click', () => {
+          if (!fbAuth) {
+            showToast('인터넷 연결 후 다시 시도해 주세요.');
+            return;
+          }
+          if (currentUser) {
+            const name = currentUser.displayName || currentUser.email || '계정';
+            if (confirm(`${name} 계정에서 로그아웃할까요?\n(클라우드 기록은 안전하게 유지됩니다)`)) {
+              fbAuth.signOut().then(() => showToast('로그아웃되었습니다.'));
+            }
+          } else {
+            const provider = new firebase.auth.GoogleAuthProvider();
+            fbAuth.signInWithPopup(provider).catch(err => {
+              if (err && (err.code === 'auth/popup-blocked' || err.code === 'auth/operation-not-supported-in-this-environment')) {
+                fbAuth.signInWithRedirect(provider);
+              } else {
+                console.warn('Login error:', err);
+                showToast('로그인 실패: 승인된 도메인/Google 로그인을 확인해주세요.');
+              }
+            });
+          }
+        });
+      }
+    })();
   </script>
 </body>
 </html>
