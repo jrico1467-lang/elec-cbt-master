@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="ko">
+<html lang="ko" class="dark">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -238,7 +238,7 @@
       cardStatus: {},
       examHistory: [],
       roundDrafts: {}, // [{ date, score, correct, total, bySubj }]
-      dark: false,
+      dark: true,
       lastSaved: null
     };
 
@@ -253,7 +253,7 @@
           cardStatus: p.cardStatus || {},
           examHistory: Array.isArray(p.examHistory) ? p.examHistory : [],
           roundDrafts: (p.roundDrafts && typeof p.roundDrafts === 'object') ? p.roundDrafts : {},
-          dark: !!p.dark,
+          dark: typeof p.dark === 'boolean' ? p.dark : true,
           lastSaved: p.lastSaved || null
         };
       } catch (e) {
